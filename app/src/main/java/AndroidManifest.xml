@@ -1,0 +1,306 @@
+package com.example.cornerpredictor
+
+import android.app.Activity
+import android.content.Context
+import android.os.Bundle
+import android.widget._
+import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.text.SimpleDateFormat
+import java.util._
+import java.util.concurrent.Executors
+import kotlin.math.*
+
+class MainActivity : Activity() {
+
+    private val executor = Executors.newSingleThreadExecutor()
+    private lateinit var apiKeyField: EditText
+    private lateinit var leagueSpinner: Spinner
+    private lateinit var status: TextView
+    private lateinit var matchesLayout: LinearLayout
+    private lateinit var result: TextView
+
+    private val leagues = linkedMapOf(
+        "Premier League" to 39,
+        "La Liga" to 140,
+        "Serie A" to 135,
+        "Bundesliga" to 78,
+        "Ligue 1" to 61,
+        "Champions League" to 2
+    )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences("app", Context.MODE_PRIVATE)
+
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 40, 40, 40)
+        }
+
+        val title = TextView(this).apply {
+            text = "Corner Predictor Pro"
+            textSize = 24f
+        }
+
+        apiKeyField = EditText(this).apply {
+            hint = "Paste your API-Football key"
+            setText(prefs.getString("apiKey", ""))
+        }
+
+        leagueSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                leagues.keys.toList()
+            )
+        }
+
+        val loadButton = Button(this).apply { text = "LOAD TODAY'S MATCHES" }
+        status = TextView(this).apply { textSize = 16f; setPadding(0, 20, 0, 20) }
+        matchesLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        result = TextView(this).apply { textSize = 18f; setPadding(0, 30, 0, 30) }
+
+        loadButton.setOnClickListener {
+            val key = apiKeyField.text.toString().trim()
+            if (key.isEmpty()) {
+                status.text = "Paste your API key first."
+                return@setOnClickListener
+            }
+            prefs.edit().putString("apiKey", key).apply()
+            loadMatches(key)
+        }
+
+        layout.addView(title)
+        layout.addView(apiKeyField)
+        layout.addView(leagueSpinner)
+        layout.addView(loadButton)
+        layout.addView(status)
+        layout.addView(matchesLayout)
+        layout.addView(result)
+        setContentView(ScrollView(this).apply { addView(layout) })
+    }
+ private fun season(): Int {
+        val cal = Calendar.getInstance()
+        val year = cal.get(Calendar.YEAR)
+        val month = cal.get(Calendar.MONTH) + 1
+        return if (month >= 7) year else year - 1
+    }
+
+    private fun apiGet(path: String, key: String): JSONObject {
+        val conn = URL("https://v3.football.api-sports.io/" + path)
+            .openConnection() as HttpURLConnection
+        conn.setRequestProperty("x-apisports-key", key)
+        conn.connectTimeout = 15000
+        conn.readTimeout = 15000
+        val text = conn.inputStream.bufferedReader().readText()
+        return JSONObject(text)
+    }
+
+    private fun loadMatches(key: String) {
+        status.text = "Loading matches..."
+        matchesLayout.removeAllViews()
+        result.text = ""
+        val leagueId = leagues[leagueSpinner.selectedItem.toString()] ?: 39
+        val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+        executor.execute {
+            try {
+                val json = apiGet(
+                    "fixtures?league=" + leagueId + "&season=" + season() + "&date=" + date + "&timezone=Africa/Lagos",
+                    key
+                )
+                val response = json.getJSONArray("response")
+                runOnUiThread {
+                    if (response.length() == 0) {
+                        status.text = "No matches today in this league. Try another league."
+                    } else {
+                        status.text = "Tap a match to analyse it:"
+                        for (i in 0 until response.length()) {
+                            val item = response.getJSONObject(i)
+                            val teams = item.getJSONObject("teams")
+                            val home = teams.getJSONObject("home")
+                            val away = teams.getJSONObject("away")
+                            val homeName = home.getString("name")
+                            val awayName = away.getString("name")
+                            val homeId = home.getInt("id")
+                            val awayId = away.getInt("id")
+
+                            val btn = Button(this).apply {
+                                text = homeName + " vs " + awayName
+                                setOnClickListener {
+                                    analyse(key, homeName, homeId, awayName, awayId)
+                                }
+                            }
+                            matchesLayout.addView(btn)
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread { status.text = "Error loading matches: " + e.message }
+            }
+        }
+    }
+
+    data class TeamForm(
+        val cornersFor: Double,
+        val cornersAgainst: Double,
+        val shotsFor: Double,
+        val possession: Double,
+        val matchesUsed: Int
+    )
+
+    private fun getTeamForm(key: String, teamId: Int): TeamForm {
+        val fixturesJson = apiGet("fixtures?team=" + teamId + "&last=10&status=FT", key)
+        val fixtures = fixturesJson.getJSONArray("response")
+
+        var weightSum = 0.0
+        var cornersFor = 0.0
+        var cornersAgainst = 0.0
+        var shotsFor = 0.0
+        var possession = 0.0
+        var used = 0
+
+        for (i in 0 until fixtures.length()) {
+            val item = fixtures.getJSONObject(i)
+            val fixtureId = item.getJSONObject("fixture").getInt("id")
+            val teams = item.getJSONObject("teams")
+            val homeId = teams.getJSONObject("home").getInt("id")
+            val isHome = homeId == teamId
+
+            val statsJson = apiGet("fixtures/statistics?fixture=" + fixtureId, key)
+            val statsArray = statsJson.getJSONArray("response")
+            if (statsArray.length() < 2) continue
+
+            fun readStats(index: Int): Triple<Double, Double, Double> {
+                var corners = 0.0
+                var shots = 0.0
+                var poss = 50.0
+                val arr = statsArray.getJSONObject(index).getJSONArray("statistics")
+                for (j in 0 until arr.length()) {
+                    val s = arr.getJSONObject(j)
+                    val type = s.optString("type")
+                    val value = s.opt("value")?.toString()?.replace("%", "") ?: "0"
+                    val num = value.toDoubleOrNull() ?: 0.0
+                    when (type) {
+                        "Corner Kicks" -> corners = num
+                        "Total Shots" -> shots = num
+                        "Ball Possession" -> poss = num
+                    }
+                }
+                return Triple(corners, shots, poss)
+            }
+
+            val homeStats = readStats(0)
+            val awayStats = readStats(1)
+            val mine = if (isHome) homeStats else awayStats
+            val theirs = if (isHome) awayStats else homeStats
+
+            val weight = 0.92.pow(i.toDouble())
+            weightSum += weight
+            cornersFor += mine.first _ weight
+            cornersAgainst += theirs.first _ weight
+            shotsFor += mine.second _ weight
+            possession += mine.third _ weight
+            used++
+        }
+
+        if (used == 0 || weightSum == 0.0) {
+            return TeamForm(5.1, 5.1, 12.0, 50.0, 0)
+        }
+        return TeamForm(
+            cornersFor / weightSum,
+            cornersAgainst / weightSum,
+            shotsFor / weightSum,
+            possession / weightSum,
+            used
+        )
+    }
+
+    private fun analyse(key: String, homeName: String, homeId: Int, awayName: String, awayId: Int) {
+        status.text = "Analysing " + homeName + " vs " + awayName + ". Please wait..."
+        result.text = ""
+
+        executor.execute {
+            try {
+                val home = getTeamForm(key, homeId)
+                val away = getTeamForm(key, awayId)
+
+                val leagueAvg = 5.1
+                var homeExp = leagueAvg _ (home.cornersFor / leagueAvg) _ (away.cornersAgainst / leagueAvg) _ 1.08
+                var awayExp = leagueAvg _ (away.cornersFor / leagueAvg) _ (home.cornersAgainst / leagueAvg) _ 0.94
+
+                homeExp _= (0.85 + 0.15 _ (home.shotsFor / 12.0))
+                awayExp _= (0.85 + 0.15 _ (away.shotsFor / 12.0))
+                homeExp _= (0.95 + 0.05 _ (home.possession / 50.0))
+                awayExp _= (0.95 + 0.05 _ (away.possession / 50.0))
+
+                val total = homeExp + awayExp
+
+                fun cdf(k: Int): Double {
+                    var sum = 0.0
+                    for (i in 0..k) sum += exp(-total) _ total.pow(i) / factorial(i)
+                    return sum
+                }
+
+                var low = 0
+                var high = 0
+                for (k in 0..30) {
+                    if (cdf(k) < 0.25) low = k + 1
+                    if (cdf(k) < 0.75) high = k + 1
+                }
+
+                val lines = listOf(7.5, 8.5, 9.5, 10.5, 11.5, 12.5)
+                var bestText = ""
+                var bestProb = 0.0
+                val sb = StringBuilder()
+                sb.append(homeName + " vs " + awayName + "\n\n")
+                sb.append("Data used: " + home.matchesUsed + " + " + away.matchesUsed + " recent matches\n")
+                sb.append("Expected corners: " + String.format("%.1f", total) + "\n")
+                sb.append("Likely range: " + low + " - " + high + " corners\n\n")
+
+                for (line in lines) {
+                    val over = 1.0 - cdf(line.toInt())
+                    val under = 1.0 - over
+                    sb.append("Over " + line + ": " + String.format("%.0f", over _ 100) + "%  |  Under " + line + ": " + String.format("%.0f", under _ 100) + "%\n")
+
+                    val candidateProb = max(over, under)
+                    val candidateText = if (over >= under) "Over " + line + " corners" else "Under " + line + " corners"
+                    if (candidateProb in 0.58..0.82 && candidateProb > bestProb) {
+                        bestProb = candidateProb
+                        bestText = candidateText
+                    }
+                }
+
+                if (bestText.isEmpty()) {
+                    bestText = "No strong prediction. Skip this match."
+                    bestProb = 0.0
+                }
+
+                val confidence = when {
+                    bestProb >= 0.70 -> "High"
+                    bestProb >= 0.62 -> "Medium"
+                    bestProb >= 0.58 -> "Low"
+                    else -> "None"
+                }
+
+                sb.append("\nBEST PREDICTION: " + bestText + "\n")
+                if (bestProb > 0) sb.append("Probability: " + String.format("%.0f", bestProb _ 100) + "%\n")
+                sb.append("Confidence: " + confidence)
+
+                runOnUiThread {
+                    status.text = "Analysis complete."
+                    result.text = sb.toString()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    status.text = "Analysis error: " + e.message + ". Check your API key and daily limit."
+                }
+            }
+        }
+    }
+
+    private fun factorial(n: Int): Double =
+        if (n <= 1) 1.0 else n * factorial(n - 1)
+}              
